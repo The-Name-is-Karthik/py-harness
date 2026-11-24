@@ -1,0 +1,43 @@
+[project]
+name = "py-harness"
+version = "0.1.0"
+description = "A framework-free coding agent runtime and OO-HARNESS optimizer"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.0",
+    "google-genai",
+    "anthropic",
+    "openai",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "typer",
+    "rich",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[project.scripts]
+py-harness = "cli.main:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["harness", "cli"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
