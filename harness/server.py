@@ -14,7 +14,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from harness.base import BaseHarness
-from harness.llm import GeminiModel, Model
+from harness.llm import Model, create_model
+from harness.middleware import (
+    AutoCompactMiddleware,
+    CostCapMiddleware,
+    StuckDetectorMiddleware,
+    TurnLimitMiddleware,
+)
 from harness.safety import ApprovalMode, SafetyPolicy
 from harness.storage import SessionStore
 from harness.types import EventType, HarnessEvent, HarnessState
@@ -24,6 +30,8 @@ class CreateSessionRequest(BaseModel):
     cwd: str = "."
     approval_mode: ApprovalMode = ApprovalMode.DEFAULT
     harness_class: str = "BaseHarness"
+    provider: str = "gemini"
+    model_name: str | None = None
 
 
 class CreateSessionResponse(BaseModel):
@@ -54,6 +62,8 @@ class _ActiveSession:
     cwd: Path
     approval_mode: ApprovalMode
     harness_class: str
+    provider: str = "gemini"
+    model_name: str | None = None
     pending_approval: _PendingApproval | None = None
 
 
@@ -64,7 +74,6 @@ def create_app(
     """Create a FastAPI application wired to SessionStore and a Model factory."""
     app = FastAPI(title="py-harness", version="0.1.0")
     session_store = store if store is not None else SessionStore("sessions.db")
-    make_model: Callable[[], Model] = model_factory if model_factory is not None else GeminiModel
     active_sessions: dict[str, _ActiveSession] = {}
 
     @app.post("/sessions", response_model=CreateSessionResponse)
@@ -83,6 +92,8 @@ def create_app(
             cwd=resolved_cwd,
             approval_mode=body.approval_mode,
             harness_class=body.harness_class,
+            provider=body.provider,
+            model_name=body.model_name,
         )
         return CreateSessionResponse(
             session_id=session_id,
@@ -153,10 +164,22 @@ def create_app(
             cwd=session.cwd,
             approval_callback=approval_cb,
         )
+        model = (
+            model_factory()
+            if model_factory is not None
+            else create_model(session.provider, session.model_name)
+        )
+        middlewares = [
+            TurnLimitMiddleware(),
+            CostCapMiddleware(),
+            StuckDetectorMiddleware(),
+            AutoCompactMiddleware(model=model),
+        ]
         harness = BaseHarness(
-            model=make_model(),
+            model=model,
             cwd=session.cwd,
             state=harness_state,
+            middlewares=middlewares,
             safety=safety,
         )
         session_store.update_session(session_id, status="running")

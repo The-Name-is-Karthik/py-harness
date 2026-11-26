@@ -13,6 +13,7 @@ from harness.llm import Model
 from harness.middleware import Middleware, MiddlewareHaltError
 from harness.safety import SafetyPolicy
 from harness.skills import SkillRegistry
+from harness.subagent import register_subagent_tool
 from harness.tools import ToolRegistry, create_default_registry
 from harness.types import EventType, HarnessEvent, HarnessState, Message, Role, ToolCall
 
@@ -32,9 +33,13 @@ class BaseHarness:
         middlewares: list[Middleware] | None = None,
         safety: SafetyPolicy | None = None,
         skills: SkillRegistry | None = None,
+        enable_subagents: bool = True,
+        subagent_depth: int = 0,
+        max_subagent_depth: int = 2,
     ) -> None:
         self.model = model
         self.cwd = Path(cwd).resolve()
+        custom_tools = tools is not None
         self.tools = tools if tools is not None else create_default_registry(self.cwd)
         self.max_turns = max_turns
         self.state = state if state is not None else HarnessState(cwd=str(self.cwd))
@@ -43,6 +48,16 @@ class BaseHarness:
         self.skills = skills if skills is not None else SkillRegistry(self.cwd)
         if skills is not None or self.skills.skills:
             self.skills.register_tool(self.tools)
+        if not custom_tools and enable_subagents and subagent_depth < max_subagent_depth:
+            register_subagent_tool(
+                self.tools,
+                model=self.model,
+                cwd=self.cwd,
+                safety=self.safety,
+                depth=subagent_depth,
+                max_depth=max_subagent_depth,
+                harness_cls=type(self),
+            )
 
     def build_system_prompt(self, state: HarnessState) -> str:
         """Build the system prompt, including AGENTS.md context and <available_skills>."""

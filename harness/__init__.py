@@ -3,7 +3,8 @@
 from harness.base import BaseHarness
 from harness.compaction import compact_messages, estimate_tokens, is_context_length_error
 from harness.context import discover_context
-from harness.llm import AnthropicModel, GeminiModel, MockModel, Model, OpenAIModel
+from harness.llm import AnthropicModel, GeminiModel, MockModel, Model, OpenAIModel, create_model
+from harness.mcp import MCPClient, MCPServerConfig, MCPTransport, StdioMCPTransport
 from harness.middleware import (
     AutoCompactMiddleware,
     CostCapMiddleware,
@@ -14,6 +15,7 @@ from harness.middleware import (
 )
 from harness.safety import HARDCODED_DENY_PATTERNS, ApprovalMode, SafetyPolicy
 from harness.skills import SkillInfo, SkillRegistry
+from harness.subagent import DelegateTaskArgs, register_subagent_tool
 from harness.tools import ToolRegistry, create_default_registry
 from harness.types import (
     EventType,
@@ -32,11 +34,15 @@ __all__ = [
     "AutoCompactMiddleware",
     "BaseHarness",
     "CostCapMiddleware",
+    "DelegateTaskArgs",
     "EventType",
     "GeminiModel",
     "HarnessEvent",
     "HarnessState",
     "LLMResponse",
+    "MCPClient",
+    "MCPServerConfig",
+    "MCPTransport",
     "Message",
     "Middleware",
     "MiddlewareHaltError",
@@ -47,13 +53,16 @@ __all__ = [
     "SafetyPolicy",
     "SkillInfo",
     "SkillRegistry",
+    "StdioMCPTransport",
     "StuckDetectorMiddleware",
     "ToolCall",
     "ToolRegistry",
     "TurnLimitMiddleware",
     "compact_messages",
     "create_default_registry",
+    "create_model",
     "discover_context",
     "estimate_tokens",
     "is_context_length_error",
+    "register_subagent_tool",
 ]

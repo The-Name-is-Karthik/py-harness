@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from collections.abc import Callable, Sequence
@@ -98,9 +99,10 @@ class GeminiModel:
                 if msg.content:
                     parts.append(types.Part.from_text(text=msg.content))
                 for tc in msg.tool_calls:
-                    parts.append(
-                        types.Part.from_function_call(name=tc.name, args=tc.arguments)
-                    )
+                    part = types.Part.from_function_call(name=tc.name, args=tc.arguments)
+                    if tc.thought_signature:
+                        part.thought_signature = base64.b64decode(tc.thought_signature)
+                    parts.append(part)
                 contents.append(types.Content(role="model", parts=parts))
             elif msg.role == Role.TOOL:
                 contents.append(
@@ -144,10 +146,17 @@ class GeminiModel:
                         text_chunks.append(part.text)
                     elif part.function_call:
                         fc = part.function_call
+                        raw_sig = getattr(part, "thought_signature", None)
+                        sig_b64 = (
+                            base64.b64encode(raw_sig).decode("ascii")
+                            if isinstance(raw_sig, (bytes, bytearray))
+                            else None
+                        )
                         parsed_calls.append(
                             ToolCall(
                                 name=fc.name,
                                 arguments=dict(fc.args) if fc.args else {},
+                                thought_signature=sig_b64,
                             )
                         )
 
@@ -365,3 +374,15 @@ class OpenAIModel:
             output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             finish_reason=choice.finish_reason or "stop",
         )
+
+
+def create_model(provider: str = "gemini", model_name: str | None = None) -> Model:
+    """Instantiate a Model adapter by provider name ('gemini', 'anthropic', 'openai')."""
+    normalized = provider.strip().lower()
+    if normalized == "gemini":
+        return GeminiModel(model_name=model_name)
+    if normalized == "anthropic":
+        return AnthropicModel(model_name=model_name)
+    if normalized == "openai":
+        return OpenAIModel(model_name=model_name)
+    raise ValueError(f"Unsupported provider '{provider}'. Choose from: gemini, anthropic, openai.")

@@ -14,7 +14,13 @@ from rich.console import Console
 from rich.panel import Panel
 
 from harness.base import BaseHarness
-from harness.llm import GeminiModel
+from harness.llm import create_model
+from harness.middleware import (
+    AutoCompactMiddleware,
+    CostCapMiddleware,
+    StuckDetectorMiddleware,
+    TurnLimitMiddleware,
+)
 from harness.safety import ApprovalMode, SafetyPolicy
 
 app = typer.Typer(name="py-harness", help="py-harness coding agent CLI and server.")
@@ -59,7 +65,13 @@ def serve(
     uvicorn.run("harness.server:app", host=host, port=port, reload=reload)
 
 
-async def _run_local(task: str, mode: ApprovalMode, cwd: Path) -> None:
+async def _run_local(
+    task: str,
+    mode: ApprovalMode,
+    cwd: Path,
+    provider: str,
+    model_name: str | None,
+) -> None:
     def local_approve(tool_name: str, args: dict[str, Any], reason: str) -> bool:
         console.print(
             Panel(
@@ -70,18 +82,37 @@ async def _run_local(task: str, mode: ApprovalMode, cwd: Path) -> None:
         )
         return typer.confirm("Approve tool execution?", default=False)
 
+    model = create_model(provider, model_name)
+    middlewares = [
+        TurnLimitMiddleware(),
+        CostCapMiddleware(),
+        StuckDetectorMiddleware(),
+        AutoCompactMiddleware(model=model),
+    ]
     safety = SafetyPolicy(mode=mode, cwd=cwd, approval_callback=local_approve)
-    harness = BaseHarness(model=GeminiModel(), cwd=cwd, safety=safety)
+    harness = BaseHarness(model=model, cwd=cwd, middlewares=middlewares, safety=safety)
     async for ev in harness.run_stream(task):
         _render_event(ev.type.value, {"turn": ev.turn, "data": ev.data})
 
 
-def _run_remote(task: str, mode: ApprovalMode, cwd: Path, server: str) -> None:
+def _run_remote(
+    task: str,
+    mode: ApprovalMode,
+    cwd: Path,
+    server: str,
+    provider: str,
+    model_name: str | None,
+) -> None:
     base_url = server.rstrip("/")
     with httpx.Client(timeout=None) as client:
         resp = client.post(
             f"{base_url}/sessions",
-            json={"cwd": str(cwd.resolve()), "approval_mode": mode.value},
+            json={
+                "cwd": str(cwd.resolve()),
+                "approval_mode": mode.value,
+                "provider": provider,
+                "model_name": model_name,
+            },
         )
         resp.raise_for_status()
         session_id = resp.json()["session_id"]
@@ -134,12 +165,18 @@ def run(
     local: Annotated[
         bool, typer.Option("--local", help="Run directly in-process without server.")
     ] = False,
+    provider: Annotated[
+        str, typer.Option(help="LLM provider: gemini, anthropic, or openai.")
+    ] = "gemini",
+    model: Annotated[
+        str | None, typer.Option(help="Optional model name override.")
+    ] = None,
 ) -> None:
     """Execute a task via the FastAPI SSE server or directly in-process (--local)."""
     if local:
-        asyncio.run(_run_local(task, mode, cwd))
+        asyncio.run(_run_local(task, mode, cwd, provider, model))
     else:
-        _run_remote(task, mode, cwd, server)
+        _run_remote(task, mode, cwd, server, provider, model)
 
 
 if __name__ == "__main__":
