@@ -1,0 +1,25 @@
+{
+  "total": 18,
+  "by_class": {
+    "2xx": 11,
+    "3xx": 2,
+    "4xx": 3,
+    "5xx": 2
+  },
+  "top_paths": [
+    [
+      "/api/users",
+      5
+    ],
+    [
+      "/",
+      4
+    ],
+    [
+      "/api/orders",
+      4
+    ]
+  ],
+  "p50_ms": 26.0,
+  "malformed": 3
+}

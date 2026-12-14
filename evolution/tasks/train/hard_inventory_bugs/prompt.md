@@ -1,0 +1,1 @@
+`pytest test_inventory.py` fails. Find and fix the underlying bugs in the `inventory` package without editing the tests. Money is integer cents. Keep all existing behavior the tests don't mention, including which exception types are raised.
