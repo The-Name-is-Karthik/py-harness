@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+browser = ["playwright"]
 dev = [
     "pytest",
     "pytest-asyncio",
@@ -41,3 +42,4 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["evolution/tasks"]

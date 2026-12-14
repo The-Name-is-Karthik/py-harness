@@ -19,6 +19,10 @@ class Role(StrEnum):
     TOOL = "tool"
 
 
+# Marker key: a provider returned tool arguments that were not valid JSON.
+INVALID_ARGS_KEY = "_invalid_json_arguments"
+
+
 class ToolCall(BaseModel):
     """A single tool invocation requested by the LLM."""
 

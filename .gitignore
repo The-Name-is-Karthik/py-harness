@@ -9,3 +9,9 @@ sessions.db
 *.egg-info/
 dist/
 build/
+
+# Local tooling / generated
+.claude/
+skills-lock.json
+.archify/
+*.db

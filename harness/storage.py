@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from harness.types import HarnessEvent
+from harness.types import HarnessEvent, Message
 
 
 class SessionStore:
@@ -55,6 +55,16 @@ class SessionStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    session_id TEXT PRIMARY KEY,
+                    messages_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id)
+                )
+                """
             )
 
     def create_session(
@@ -127,6 +137,31 @@ class SessionStore:
                 """,
                 (session_id, seq, event.type.value, payload, created_at),
             )
+
+    def save_messages(self, session_id: str, messages: list[Message]) -> None:
+        """Persist the full conversation so a session can resume after a restart."""
+        payload = json.dumps([m.model_dump(mode="json") for m in messages])
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversations (session_id, messages_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, payload, datetime.now(UTC).isoformat()),
+            )
+
+    def load_messages(self, session_id: str) -> list[Message]:
+        """Load a session's saved conversation (empty list if none)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT messages_json FROM conversations WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            return []
+        return [Message.model_validate(m) for m in json.loads(row["messages_json"])]
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         """Fetch session metadata and ordered events, or None if not found."""

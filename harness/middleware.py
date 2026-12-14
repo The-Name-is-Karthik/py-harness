@@ -12,6 +12,7 @@ from harness.compaction import (
     compact_messages,
 )
 from harness.llm import Model
+from harness.pruning import ToolResultPruneMiddleware
 from harness.types import HarnessState, Message, ToolCall
 
 
@@ -52,7 +53,8 @@ class TurnLimitMiddleware:
         messages: list[Message],
         state: HarnessState,
     ) -> list[Message]:
-        if state.turn_count > self.max_turns:
+        run_turns = state.turn_count - int(state.metadata.get("run_start_turn", 0))
+        if run_turns > self.max_turns:
             raise MiddlewareHaltError(f"Turn limit exceeded ({self.max_turns}).")
         return messages
 
@@ -91,13 +93,44 @@ class CostCapMiddleware:
         return result
 
 
+class TokenBudgetMiddleware:
+    """Halts execution once total tokens used reach max_tokens (works for $0-cost models)."""
+
+    def __init__(self, max_tokens: int = 1_000_000) -> None:
+        self.max_tokens = max_tokens
+
+    async def before_turn(
+        self,
+        messages: list[Message],
+        state: HarnessState,
+    ) -> list[Message]:
+        if state.total_tokens >= self.max_tokens:
+            raise MiddlewareHaltError(
+                f"Token budget exceeded ({state.total_tokens} >= {self.max_tokens})."
+            )
+        return messages
+
+    async def after_tool(
+        self,
+        call: ToolCall,
+        result: str,
+        state: HarnessState,
+    ) -> str:
+        return result
+
+
 class StuckDetectorMiddleware:
-    """Detects repeated identical tool calls using SHA-256 of (name, sorted JSON args)."""
+    """Detects a tool call repeated with identical arguments AND an identical result.
+
+    Re-running the same command is fine while its output keeps changing (for example running
+    the tests after each fix); it only counts as stuck when nothing observable changes.
+    """
 
     def __init__(self, warn_after: int = 2, halt_after: int = 5) -> None:
         self.warn_after = warn_after
         self.halt_after = halt_after
-        self._counts: dict[str, int] = {}
+        self._seen: dict[str, tuple[str, int]] = {}
+        self._run_marker = 0
 
     @staticmethod
     def _hash_call(call: ToolCall) -> str:
@@ -121,9 +154,15 @@ class StuckDetectorMiddleware:
         result: str,
         state: HarnessState,
     ) -> str:
+        marker = int(state.metadata.get("run_start_turn", 0))
+        if marker != self._run_marker:
+            self._seen.clear()
+            self._run_marker = marker
         digest = self._hash_call(call)
-        count = self._counts.get(digest, 0) + 1
-        self._counts[digest] = count
+        outcome = hashlib.sha256(result.encode("utf-8")).hexdigest()
+        previous_outcome, previous_count = self._seen.get(digest, ("", 0))
+        count = previous_count + 1 if previous_outcome == outcome else 1
+        self._seen[digest] = (outcome, count)
 
         if count >= self.halt_after:
             raise MiddlewareHaltError(
@@ -173,3 +212,21 @@ class AutoCompactMiddleware:
         state: HarnessState,
     ) -> str:
         return result
+
+
+def default_middlewares(
+    model: Model,
+    *,
+    max_turns: int = 50,
+    max_cost_usd: float = 2.00,
+    max_tokens: int = 1_000_000,
+) -> list[Middleware]:
+    """Standard production stack: turn/cost/token limits, stuck detection, auto-compaction."""
+    return [
+        TurnLimitMiddleware(max_turns=max_turns),
+        CostCapMiddleware(max_cost_usd=max_cost_usd),
+        TokenBudgetMiddleware(max_tokens=max_tokens),
+        StuckDetectorMiddleware(),
+        ToolResultPruneMiddleware(),
+        AutoCompactMiddleware(model=model),
+    ]

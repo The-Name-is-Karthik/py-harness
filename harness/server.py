@@ -15,15 +15,12 @@ from pydantic import BaseModel, Field
 
 from harness.base import BaseHarness
 from harness.llm import Model, create_model
-from harness.middleware import (
-    AutoCompactMiddleware,
-    CostCapMiddleware,
-    StuckDetectorMiddleware,
-    TurnLimitMiddleware,
-)
+from harness.middleware import default_middlewares
+from harness.retry import RetryingModel
 from harness.safety import ApprovalMode, SafetyPolicy
 from harness.storage import SessionStore
 from harness.types import EventType, HarnessEvent, HarnessState
+from harness.variants import resolve_harness_class
 
 
 class CreateSessionRequest(BaseModel):
@@ -32,6 +29,7 @@ class CreateSessionRequest(BaseModel):
     harness_class: str = "BaseHarness"
     provider: str = "gemini"
     model_name: str | None = None
+    plan_first: bool = False
 
 
 class CreateSessionResponse(BaseModel):
@@ -64,7 +62,15 @@ class _ActiveSession:
     harness_class: str
     provider: str = "gemini"
     model_name: str | None = None
+    plan_first: bool = False
+    harness: BaseHarness | None = None
+    queue: asyncio.Queue[HarnessEvent | None] | None = None
+    producer: asyncio.Task[None] | None = None
     pending_approval: _PendingApproval | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.producer is not None and not self.producer.done()
 
 
 def create_app(
@@ -76,8 +82,71 @@ def create_app(
     session_store = store if store is not None else SessionStore("sessions.db")
     active_sessions: dict[str, _ActiveSession] = {}
 
+    def _get_active(session_id: str) -> _ActiveSession:
+        session = active_sessions.get(session_id)
+        if session is not None:
+            return session
+        persisted = session_store.get_session(session_id)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        session = _ActiveSession(
+            session_id=session_id,
+            cwd=Path(persisted["cwd"]),
+            approval_mode=ApprovalMode(persisted["approval_mode"]),
+            harness_class=persisted["harness_class"],
+        )
+        active_sessions[session_id] = session
+        return session
+
+    def _build_harness(session: _ActiveSession) -> BaseHarness:
+        """Create the session's harness once; it keeps its conversation between runs."""
+
+        async def approval_cb(tool_name: str, args: dict[str, Any], reason: str) -> bool:
+            pending = _PendingApproval(event=asyncio.Event())
+            session.pending_approval = pending
+            if session.queue is not None:
+                await session.queue.put(
+                    HarnessEvent(
+                        type=EventType.APPROVAL_REQUIRED,
+                        turn=harness.state.turn_count,
+                        data={
+                            "name": tool_name,
+                            "arguments": args,
+                            "reason": reason,
+                            "pending": True,
+                        },
+                    )
+                )
+            await pending.event.wait()
+            session.pending_approval = None
+            return pending.approved
+
+        model = (
+            model_factory()
+            if model_factory is not None
+            else RetryingModel(create_model(session.provider, session.model_name))
+        )
+        harness = resolve_harness_class(session.harness_class)(
+            model=model,
+            cwd=session.cwd,
+            state=HarnessState(session_id=session.session_id, cwd=str(session.cwd)),
+            middlewares=default_middlewares(model),
+            self_check=True,
+            stream_text=True,
+            plan_first=session.plan_first,
+            safety=SafetyPolicy(
+                mode=session.approval_mode, cwd=session.cwd, approval_callback=approval_cb
+            ),
+        )
+        harness.messages = session_store.load_messages(session.session_id)
+        return harness
+
     @app.post("/sessions", response_model=CreateSessionResponse)
     async def create_session(body: CreateSessionRequest) -> CreateSessionResponse:
+        try:
+            resolve_harness_class(body.harness_class)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         session_id = uuid.uuid4().hex[:16]
         resolved_cwd = Path(body.cwd).resolve()
         session_store.create_session(
@@ -94,6 +163,7 @@ def create_app(
             harness_class=body.harness_class,
             provider=body.provider,
             model_name=body.model_name,
+            plan_first=body.plan_first,
         )
         return CreateSessionResponse(
             session_id=session_id,
@@ -122,66 +192,39 @@ def create_app(
         pending.event.set()
         return {"status": "resolved", "approved": body.approved}
 
-    @app.post("/sessions/{session_id}/run")
-    async def run_session(session_id: str, body: RunTaskRequest) -> StreamingResponse:
+    @app.post("/sessions/{session_id}/cancel")
+    async def cancel_run(session_id: str) -> dict[str, Any]:
         session = active_sessions.get(session_id)
         if session is None:
-            persisted = session_store.get_session(session_id)
-            if persisted is None:
-                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
-            session = _ActiveSession(
-                session_id=session_id,
-                cwd=Path(persisted["cwd"]),
-                approval_mode=ApprovalMode(persisted["approval_mode"]),
-                harness_class=persisted["harness_class"],
-            )
-            active_sessions[session_id] = session
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        if not session.running:
+            raise HTTPException(status_code=409, detail="No run in progress for this session.")
+        if session.pending_approval is not None:
+            session.pending_approval.approved = False
+            session.pending_approval.event.set()
+        assert session.producer is not None
+        session.producer.cancel()
+        return {"status": "cancelling"}
 
+    @app.post("/sessions/{session_id}/undo")
+    async def undo_run(session_id: str) -> dict[str, Any]:
+        session = _get_active(session_id)
+        if session.running:
+            raise HTTPException(status_code=409, detail="A run is in progress for this session.")
+        harness = session.harness or _build_harness(session)
+        session.harness = harness
+        return {"reverted": harness.undo()}
+
+    @app.post("/sessions/{session_id}/run")
+    async def run_session(session_id: str, body: RunTaskRequest) -> StreamingResponse:
+        session = _get_active(session_id)
+        if session.running:
+            raise HTTPException(status_code=409, detail="A run is already in progress.")
+        if session.harness is None:
+            session.harness = _build_harness(session)
+        harness = session.harness
         event_queue: asyncio.Queue[HarnessEvent | None] = asyncio.Queue()
-        harness_state = HarnessState(session_id=session_id, cwd=str(session.cwd))
-
-        async def approval_cb(tool_name: str, args: dict[str, Any], reason: str) -> bool:
-            pending = _PendingApproval(event=asyncio.Event())
-            session.pending_approval = pending
-            await event_queue.put(
-                HarnessEvent(
-                    type=EventType.APPROVAL_REQUIRED,
-                    turn=harness_state.turn_count,
-                    data={
-                        "name": tool_name,
-                        "arguments": args,
-                        "reason": reason,
-                        "pending": True,
-                    },
-                )
-            )
-            await pending.event.wait()
-            session.pending_approval = None
-            return pending.approved
-
-        safety = SafetyPolicy(
-            mode=session.approval_mode,
-            cwd=session.cwd,
-            approval_callback=approval_cb,
-        )
-        model = (
-            model_factory()
-            if model_factory is not None
-            else create_model(session.provider, session.model_name)
-        )
-        middlewares = [
-            TurnLimitMiddleware(),
-            CostCapMiddleware(),
-            StuckDetectorMiddleware(),
-            AutoCompactMiddleware(model=model),
-        ]
-        harness = BaseHarness(
-            model=model,
-            cwd=session.cwd,
-            state=harness_state,
-            middlewares=middlewares,
-            safety=safety,
-        )
+        session.queue = event_queue
         session_store.update_session(session_id, status="running")
 
         async def produce() -> None:
@@ -189,27 +232,38 @@ def create_app(
             try:
                 async for ev in harness.run_stream(body.task):
                     await event_queue.put(ev)
+            except asyncio.CancelledError:
+                final_status = "cancelled"
+                await event_queue.put(
+                    HarnessEvent(
+                        type=EventType.ERROR,
+                        turn=harness.state.turn_count,
+                        data={"error": "Run cancelled."},
+                    )
+                )
             except Exception as exc:  # noqa: BLE001 - surface runtime error over SSE
                 final_status = "error"
                 await event_queue.put(
                     HarnessEvent(
                         type=EventType.ERROR,
-                        turn=harness_state.turn_count,
+                        turn=harness.state.turn_count,
                         data={"error": str(exc)},
                     )
                 )
             finally:
+                session_store.save_messages(session_id, harness.messages)
                 session_store.update_session(
                     session_id,
                     status=final_status,
-                    total_cost_usd=harness_state.total_cost_usd,
+                    total_cost_usd=harness.state.total_cost_usd,
                 )
                 await event_queue.put(None)
 
-        producer_task = asyncio.create_task(produce())
+        session.producer = asyncio.create_task(produce())
+        producer_task = session.producer
 
         async def event_stream() -> AsyncIterator[str]:
-            seq = 0
+            seq = len(session_store.get_session(session_id)["events"])  # type: ignore[index]
             try:
                 while True:
                     ev = await event_queue.get()

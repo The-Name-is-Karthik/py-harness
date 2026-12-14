@@ -1,96 +1,24 @@
-"""Deterministic local tools and Pydantic-validated ToolRegistry."""
+"""Deterministic built-in coding tools: bash, read_file, write_file, search_replace, glob, grep."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 import re
 import shutil
 import signal
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, Field
 
-MAX_OUTPUT_CHARS = 25_000
+from harness.registry import MAX_OUTPUT_CHARS, RegisteredTool, ToolRegistry, _truncate
 
-
-def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    omitted = len(text) - limit
-    return f"{text[:limit]}\n... [truncated {omitted} chars]"
-
-
-@dataclass(slots=True)
-class RegisteredTool:
-    """Metadata and callable for a registered tool."""
-
-    name: str
-    description: str
-    args_schema: type[BaseModel]
-    fn: Callable[..., Awaitable[str] | str]
-    is_read_only: bool = False
-
-
-class ToolRegistry:
-    """Registry of Pydantic-validated tools with read-only metadata."""
-
-    def __init__(self) -> None:
-        self._tools: dict[str, RegisteredTool] = {}
-
-    def register(
-        self,
-        name: str,
-        description: str,
-        args_schema: type[BaseModel],
-        fn: Callable[..., Awaitable[str] | str],
-        *,
-        is_read_only: bool = False,
-    ) -> None:
-        """Register a tool with its Pydantic argument schema."""
-        self._tools[name] = RegisteredTool(
-            name=name,
-            description=description,
-            args_schema=args_schema,
-            fn=fn,
-            is_read_only=is_read_only,
-        )
-
-    def get(self, name: str) -> RegisteredTool | None:
-        """Return a registered tool by name, or None."""
-        return self._tools.get(name)
-
-    def is_read_only(self, name: str) -> bool:
-        """Return whether the named tool is safe for parallel execution."""
-        tool = self._tools.get(name)
-        return tool.is_read_only if tool is not None else False
-
-    def schemas(self) -> list[dict[str, Any]]:
-        """Return JSON schemas for all registered tools."""
-        return [
-            {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.args_schema.model_json_schema(),
-            }
-            for tool in self._tools.values()
-        ]
-
-    async def execute(self, name: str, arguments: dict[str, Any]) -> str:
-        """Validate arguments via Pydantic and execute the tool."""
-        tool = self._tools.get(name)
-        if tool is None:
-            raise ValueError(f"Unknown tool: {name}")
-        validated = tool.args_schema.model_validate(arguments)
-        result = tool.fn(**validated.model_dump())
-        if inspect.isawaitable(result):
-            return str(await result)
-        return str(result)
-
+__all__ = [
+    "MAX_OUTPUT_CHARS",
+    "RegisteredTool",
+    "ToolRegistry",
+    "create_default_registry",
+]
 
 class BashArgs(BaseModel):
     cmd: str = Field(description="Shell command to execute.")
@@ -128,6 +56,14 @@ def _resolve_path(cwd: Path, raw_path: str) -> Path:
     return p if p.is_absolute() else (cwd / p)
 
 
+_SECRET_ENV = re.compile(r"(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.IGNORECASE)
+
+
+def _safe_env() -> dict[str, str]:
+    """Environment for bash subprocesses with credential-looking variables removed."""
+    return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+
+
 def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
     """Create a ToolRegistry populated with the 6 core coding tools."""
     root = Path(cwd).resolve()
@@ -140,6 +76,7 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
+            env=_safe_env(),
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -150,6 +87,13 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
                 pass
             await proc.wait()
             raise TimeoutError(f"Command timed out after {timeout}s: {cmd}") from exc
+
+        # Anything the command left running (nohup/&) would outlive the run; stop it and say so.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            leaked = True
+        except (ProcessLookupError, PermissionError):
+            leaked = False
 
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
@@ -162,6 +106,11 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
         combined = "\n".join(parts) if parts else "(no output)"
         if proc.returncode != 0:
             combined = f"Exit code: {proc.returncode}\n{combined}"
+        if leaked:
+            combined += (
+                "\n[note] Processes this command left running in the background were stopped. "
+                "Use bg_start for servers and watchers."
+            )
         return _truncate(combined)
 
     def read_file(path: str, offset: int = 0, limit: int = 500) -> str:
@@ -203,6 +152,15 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
         return f"Replaced 1 occurrence in {path}"
 
     def glob_files(pattern: str) -> str:
+        if Path(pattern).is_absolute():
+            try:
+                pattern = Path(pattern).relative_to(root).as_posix() or "*"
+            except ValueError:
+                raise ValueError(
+                    f"Pattern '{pattern}' is outside the workspace; use a path relative to {root}."
+                ) from None
+        if ".." in Path(pattern).parts:
+            raise ValueError("Patterns may not contain '..'; use a path inside the workspace.")
         matches = sorted(
             p.relative_to(root).as_posix()
             for p in root.glob(pattern)
@@ -255,14 +213,14 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
 
     registry.register(
         "bash",
-        "Execute a shell command in the workspace.",
+        "Execute a shell command in the workspace directory and return its output and exit code.",
         BashArgs,
         bash,
         is_read_only=False,
     )
     registry.register(
         "read_file",
-        "Read numbered lines from a file.",
+        "Read lines from a file. Output lines are prefixed with 'N: ' for reference only; that prefix is not part of the file, so never include it in search_replace.",
         ReadFileArgs,
         read_file,
         is_read_only=True,
@@ -276,7 +234,7 @@ def create_default_registry(cwd: Path | str = ".") -> ToolRegistry:
     )
     registry.register(
         "search_replace",
-        "Replace an exact unique substring in a file.",
+        "Replace an exact, unique substring in an existing file (whitespace must match exactly). Read the file first; for new files or large rewrites use write_file.",
         SearchReplaceArgs,
         search_replace,
         is_read_only=False,
