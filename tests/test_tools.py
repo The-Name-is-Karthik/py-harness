@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
 from harness.tools import MAX_OUTPUT_CHARS, create_default_registry
 
@@ -33,7 +32,7 @@ async def test_registry_validation_and_unknown_tool(tmp_path: Path) -> None:
     reg = create_default_registry(tmp_path)
     with pytest.raises(ValueError, match="Unknown tool"):
         await reg.execute("nonexistent", {})
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="Invalid arguments for 'read_file'.*offset"):
         await reg.execute("read_file", {"path": "a.txt", "offset": -1})
 
 
