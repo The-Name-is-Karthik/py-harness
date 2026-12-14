@@ -11,9 +11,14 @@ It started as a study of how tools like Claude Code and OpenCode work. It is a l
   </picture>
 </p>
 
+<p align="center">
+  <img alt="Animated walkthrough of the architecture, shown at 2x speed" src="docs/media/architecture-walkthrough.gif" width="760"><br>
+  <sub>Walkthrough at 2x speed. <a href="docs/media/architecture-walkthrough.webm">Full-speed WebM (80 s)</a>.</sub>
+</p>
+
 ## Contents
 
-[Highlights](#highlights) · [Quickstart](#quickstart) · [Examples](#examples) · [Usage](#usage) · [Safety](#safety) · [Testing](#testing) · [Evaluation](#evaluation) · [Project layout](#project-layout) · [Limitations](#limitations)
+[Highlights](#highlights) · [Quickstart](#quickstart) · [Examples](#examples) · [Usage](#usage) · [Try it yourself](#try-it-yourself) · [Safety](#safety) · [Testing](#testing) · [Evaluation](#evaluation) · [Project layout](#project-layout) · [Limitations](#limitations)
 
 ## Highlights
 
@@ -155,6 +160,41 @@ await mcp.connect()
 mcp.register_tools(registry)   # registers fs__read_file, ...
 ```
 
+## Try it yourself
+
+Set up a scratch directory and a provider key, then pick a feature:
+
+```bash
+export NVIDIA_API_KEY=...        # or GEMINI_API_KEY and use --provider gemini
+mkdir /tmp/play && cd /tmp/play && printf 'def add(a, b):\n    return a + b\n' > a.py
+H=/path/to/py-harness/.venv/bin/py-harness
+```
+
+| Feature | Command |
+|---|---|
+| Basic task | `$H run --local --mode yolo --provider nvidia "Add a test for add() and run it"` |
+| Subagent | `$H run --local --mode yolo --provider nvidia "Use delegate_task (read_only) to summarize a.py"` |
+| Approval prompts | `$H run --local --mode default --provider nvidia "Create notes.txt"` |
+| Read-only mode | `$H run --local --mode plan --provider nvidia "Create notes.txt"` (edits are refused) |
+| Plan first | `$H run --local --mode default --plan-first --provider nvidia "Build a small calculator CLI"` |
+| Test verifier | `$H run --local --mode yolo --verify auto --provider nvidia "Fix the failing test"` |
+| Chat and undo | `$H chat --local --mode yolo --provider nvidia`, ask for an edit, then type `/undo` |
+| Skills | Add `.agents/skills/demo/SKILL.md` with `name` and `description` frontmatter and ask the agent to use it |
+| Server | `$H serve` in one terminal, `$H chat --provider nvidia --mode default` in another |
+
+To experiment with the harness itself, subclass `BaseHarness` (see the [SDK example](#python-sdk)), change a hook, and rerun the evaluation to compare pass rates.
+
+What has been run for real, not only under test:
+
+| Component | Status |
+|---|---|
+| Core loop, tools, sessions, server, undo, plan-first | Run live (NVIDIA) and unit-tested |
+| Subagents (`delegate_task`) | Run live (NVIDIA) and unit-tested |
+| MCP client | Run against the official filesystem server and unit-tested |
+| Background processes, `browser_check` | Run against a real server and a real Chromium |
+| Skills, `AGENTS.md` discovery, `--verify` | Unit-tested only |
+| Gemini and Anthropic adapters | Unit-tested with mocks only; not run live |
+
 ## Safety
 
 `SafetyPolicy` reduces accidents. It is **not a security boundary**.
@@ -244,7 +284,7 @@ py-harness/
 └── docs/images/         # architecture diagrams and screenshots
 ```
 
-The architecture diagram was generated with [Archify](https://github.com/tt-a1i/archify) from the source at commit `53ad200`, with 25 source references verified.
+The architecture diagram was generated with [Archify](https://github.com/tt-a1i/archify) from the source at commit `2f3faa3`, with 25 source references verified.
 
 ## Limitations
 
