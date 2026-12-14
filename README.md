@@ -1,92 +1,105 @@
-# `py-harness`
+# py-harness
 
-> A framework-free, async Python 3.11+ coding-agent runtime with overridable OOP hooks, deterministic local tools, policy-as-code safety, subagent delegation, MCP stdio support, and a FastAPI SSE control plane.
+A coding-agent runtime written from scratch in Python 3.11+: an overridable agent loop, deterministic file and shell tools, a permission policy, multi-turn sessions, streaming, background processes with a real-browser check, and a small evaluation harness. It uses only `asyncio`, `pydantic` and the raw provider SDKs. There are no agent frameworks and no vector databases.
 
-No LangChain, no LangGraph, no CrewAI, no vector/RAG databases—just `asyncio`, `pydantic`, raw provider SDKs (`google-genai`, `anthropic`, `openai`), and deterministic file/shell tools.
+It started as a study of how tools like Claude Code and OpenCode work. It is a learning project and a working one, but it is not a replacement for them (see [Limitations](#limitations)).
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+    <img alt="py-harness architecture: CLI and HTTP server feed the BaseHarness loop, which talks to the model, middleware and a gated tool executor" src="docs/images/architecture-light.svg" width="900">
+  </picture>
+</p>
 
-## Key Capabilities
+## Contents
 
-- **Overridable OOP Runtime (`BaseHarness`):** Async `run_stream()` / `run()` loop with 4 composable hooks (`build_system_prompt`, `manage_context`, `on_tool_error`, `verify_before_finish`) and automatic `asyncio.gather` batching for consecutive read-only tool calls while serializing mutations.
-- **Provider-Agnostic `Model` `Protocol`:** First-class async adapters for **Google Gemini** (`GeminiModel`), **Anthropic Claude** (`AnthropicModel`), **OpenAI** (`OpenAIModel`), plus a deterministic `MockModel` for zero-network testing.
-- **Deterministic Tool Runtime (`ToolRegistry`):** Pydantic-validated schemas for `bash` (process-group `SIGKILL` timeout + 25k-char truncation), `read_file`, `write_file`, `search_replace` (unique-match guard), `glob_files`, and `grep_files` (`rg` with Python fallback).
-- **Middleware Pipeline:** Composable `before_turn` / `after_tool` safeguards—`TurnLimitMiddleware`, `CostCapMiddleware`, `StuckDetectorMiddleware` (SHA-256 over tool name + sorted JSON args), and `AutoCompactMiddleware`.
-- **Two-Layer Context Compaction:** Proactive threshold compaction + reactive overflow retry that preserves `SYSTEM` prompts and never orphans `TOOL`–`ASSISTANT` call/result pairs.
-- **Policy-as-Code Safety (`SafetyPolicy`):** `plan` (read-only), `default` (interactive approval), and `yolo` (auto-approve) modes, workspace-boundary checks, and an unbypassable 7-pattern regex deny floor enforced even in `yolo` mode.
-- **Context & Progressive Skills:** Hierarchical `AGENTS.md` discovery from git root to `cwd`, plus lazy-loaded `.agents/skills/*/SKILL.md` via `load_skill`.
-- **Subagent Delegation & MCP Client:** Bounded child `BaseHarness` spawning (`delegate_task` with `read_only` mode and recursion depth cap) and a stdio JSON-RPC 2.0 `MCPClient` that registers external MCP tools into `ToolRegistry`.
-- **FastAPI SSE Server & SQLite/JSONL Persistence:** Streaming `EventType` endpoints with an async `asyncio.Event` `/approve` handshake and `SessionStore` trajectory export.
+[Highlights](#highlights) · [Quickstart](#quickstart) · [Examples](#examples) · [Usage](#usage) · [Safety](#safety) · [Testing](#testing) · [Evaluation](#evaluation) · [Project layout](#project-layout) · [Limitations](#limitations)
 
----
+## Highlights
 
-## Architecture
-
-```text
-Typer + Rich CLI (cli/main.py)
-   │  (--local in-process or HTTP + SSE)
-   ▼
-FastAPI SSE Server (harness/server.py) ──► SQLite + JSONL Store (harness/storage.py)
-   │  (async /approve handshake)
-   ▼
-BaseHarness (harness/base.py)
-   ├── Hooks: build_system_prompt, manage_context, on_tool_error, verify_before_finish
-   ├── Middleware: TurnLimit, CostCap, StuckDetector (SHA-256), AutoCompact
-   ├── SafetyPolicy: plan / default / yolo + 7-pattern hardcoded deny floor
-   ├── Context & Skills: hierarchical AGENTS.md + lazy SKILL.md (load_skill)
-   ├── Tools: bash, read_file, write_file, search_replace, glob_files, grep_files
-   ├── Subagents & MCP: delegate_task + StdioMCPTransport JSON-RPC 2.0 client
-   └── Model Protocol: GeminiModel | AnthropicModel | OpenAIModel | MockModel
-```
-
----
+| Area | What is there |
+|---|---|
+| **Agent loop** | Async `run_stream()` / `run()` with four overridable hooks: `build_system_prompt`, `manage_context`, `on_tool_error`, `verify_before_finish`. Subclasses compose behaviour with `super()`. Consecutive read-only tool calls run concurrently; edits run in order. |
+| **Providers** | Gemini, Anthropic, OpenAI and NVIDIA NIM behind one `Model` `Protocol`, plus a deterministic `MockModel` for tests. `RetryingModel` backs off on 429/503/overload. OpenAI-compatible providers stream tokens. |
+| **Tools** | `bash`, `read_file`, `write_file`, `search_replace`, `glob_files`, `grep_files`, `todo_write`. Wrong argument names are mapped (`command` becomes `cmd`) and validation errors list the expected parameters. |
+| **App-building tools** | `bg_start` / `bg_logs` / `bg_stop` run dev servers in the background. `browser_check` opens a local page in headless Chromium and reports visible text, console errors and failed requests. `web_fetch` reads public docs. |
+| **Safety** | `plan`, `default` and `yolo` modes, an approval flow, a regex deny floor for destructive commands, a workspace boundary, credential-path blocking and secret scrubbing for subprocess environments. Not a sandbox; see [Safety](#safety). |
+| **Reliability** | Turn, cost and token limits; a stuck-loop detector keyed on call and result; stale tool-output pruning; LLM compaction with a reactive retry on context overflow; a self-check that sends back a run that edited files but never ran anything; an optional test verifier. |
+| **Sessions** | Conversations persist to SQLite and resume after a restart. Runs can be cancelled. `/undo` restores the files a run edited. |
+| **Workflow** | `--plan-first` blocks edits until a plan is approved. `AGENTS.md` discovery, lazily loaded `SKILL.md` skills, bounded subagents and an MCP stdio client. |
+| **Interfaces** | A Typer + Rich CLI (`run`, `chat`, `serve`) and a FastAPI server that streams events over SSE. |
+| **Evaluation** | 36 graded tasks (18 train, 18 held-out) with validated reference solutions, an isolated pytest grader and a baseline runner that excludes provider outages from pass rates. |
 
 ## Quickstart
 
-### 1. Install & Configure
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/The-Name-is-Karthik/py-harness.git
+cd py-harness
 uv sync --extra dev
-cp .env.example .env
+cp .env.example .env            # then set one provider key
+export GEMINI_API_KEY="..."     # or ANTHROPIC_API_KEY, OPENAI_API_KEY, NVIDIA_API_KEY
 ```
 
-Export whichever provider key you want to use:
+Run a task in-process:
 
 ```bash
-export GEMINI_API_KEY="your-gemini-key"       # default: gemini-2.5-flash
-export ANTHROPIC_API_KEY="your-anthropic-key" # default: claude-sonnet-4-20250514
-export OPENAI_API_KEY="your-openai-key"       # default: gpt-4o
+.venv/bin/py-harness run --local --provider gemini "Add a --verbose flag to cli.py"
 ```
 
-### 2. Run Deterministic Tests & Linter
+Start an interactive session (`/undo` reverts the last run's edits, `/reset` clears history, `/exit` quits):
 
 ```bash
-.venv/bin/pytest -v
-.venv/bin/ruff check harness cli tests
+.venv/bin/py-harness chat --local --provider anthropic
 ```
 
-### 3. CLI Usage (All Providers)
+Optional extras:
 
 ```bash
-# In-process (--local) with Gemini, Anthropic, or OpenAI
-.venv/bin/py-harness run --local --provider gemini "Inspect this repo and summarize it"
-.venv/bin/py-harness run --local --provider anthropic --model claude-sonnet-4-20250514 "Fix failing tests"
-.venv/bin/py-harness run --local --provider openai --model gpt-4o --mode plan "Review harness/base.py"
-
-# Client-server SSE mode
-.venv/bin/py-harness serve --port 8000
-.venv/bin/py-harness run --provider gemini --mode default "Add unit tests for utils.py"
+uv sync --extra browser && .venv/bin/playwright install chromium   # enables browser_check
 ```
 
----
+Default models: `gemini-2.5-flash`, `claude-sonnet-4-20250514`, `gpt-4o`, `nvidia/nemotron-3.5-lightning-30b-a3b`. Override with `--model`.
 
-## Python SDK & OOP Subclassing
+## Examples
+
+### A real session
+
+The harness writes a function and its tests, runs them, and reports what changed. This is unedited output from `py-harness run` against `nvidia/nemotron-3.5-lightning-30b-a3b`. The first `bash` call failed because `python` is not on this machine's PATH, and the agent corrected itself on the next turn.
+
+<p align="center"><img alt="Terminal recording of py-harness writing fizzbuzz.py and test_fizzbuzz.py and running pytest" src="docs/images/cli-run.svg" width="760"></p>
+
+### An app it built, checked in a real browser
+
+Given one prompt ("build a notes app with a JSON API and a frontend, start it with `bg_start`, verify it with `browser_check`, fix what you find"), the agent wrote `server.py`, `index.html` and `app.js`. It ran `browser_check` ten times; two of those runs reported 404s the agent then fixed. Below is the final page, screenshotted by driving it with a real Chromium: two notes added through the UI.
+
+<p align="center"><img alt="Notes app built by the harness, showing two notes with Delete buttons" src="docs/images/app-built-by-harness.png" width="640"></p>
+
+This is one model on one small app. It shows the tools close the loop; it is not a success rate.
+
+## Usage
+
+### CLI
+
+| Command | Purpose |
+|---|---|
+| `py-harness run "<task>" --local` | One task, in-process. Without `--local` it talks to a running server. |
+| `py-harness chat --local` | Multi-turn session in the terminal. |
+| `py-harness serve --port 8000` | Start the HTTP + SSE server. |
+
+Useful flags on `run` and `chat`: `--mode plan|default|yolo`, `--provider`, `--model`, `--cwd`, `--verify auto` (run the project's tests before the agent may finish), `--plan-first` (no edits until a plan is approved).
+
+### Python SDK
 
 ```python
 import asyncio
-from harness import BaseHarness, GeminiModel, ApprovalMode, SafetyPolicy, HarnessState, Message
+from harness import (
+    ApprovalMode, BaseHarness, GeminiModel, HarnessState, Message,
+    RetryingModel, SafetyPolicy, default_middlewares,
+)
 
-class VerifiedHarness(BaseHarness):
+class TestsFirst(BaseHarness):
     def build_system_prompt(self, state: HarnessState) -> str:
         return super().build_system_prompt(state) + "\nAlways run pytest before finishing."
 
@@ -96,74 +109,148 @@ class VerifiedHarness(BaseHarness):
         return super().verify_before_finish(messages, state)
 
 async def main() -> None:
-    harness = VerifiedHarness(
-        model=GeminiModel("gemini-2.5-flash"),
+    model = RetryingModel(GeminiModel("gemini-2.5-flash"))
+    harness = TestsFirst(
+        model=model,
         cwd=".",
+        middlewares=default_middlewares(model),
         safety=SafetyPolicy(mode=ApprovalMode.DEFAULT, cwd="."),
+        self_check=True,
     )
-    final_text, state = await harness.run("Fix the bug in app.py")
-    print(final_text, state.turn_count, state.total_tokens)
+    text, state = await harness.run("Fix the bug in app.py")
+    follow_up, _ = await harness.run("Now add a regression test")   # same conversation
+    print(text, follow_up, state.turn_count, state.total_tokens)
 
 asyncio.run(main())
 ```
 
-### Connecting an MCP Stdio Server
+Subclasses can be registered by name with `register_harness_class`, so a server session can select one through its `harness_class` field.
+
+### HTTP API
+
+Start the server with `py-harness serve`, then:
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/sessions` | Create a session (`cwd`, `approval_mode`, `provider`, `model_name`, `harness_class`, `plan_first`) |
+| `POST` | `/sessions/{id}/run` | Run one user turn; streams events as SSE. `409` if a run is active |
+| `POST` | `/sessions/{id}/approve` | Resolve a pending approval (`{"approved": true}`) |
+| `POST` | `/sessions/{id}/cancel` | Cancel the active run |
+| `POST` | `/sessions/{id}/undo` | Revert the files edited by the last run that changed any |
+| `GET` | `/sessions/{id}` | Session metadata and ordered events |
+
+The server has no authentication and binds to `127.0.0.1` by default. Do not expose it publicly.
+
+### MCP
 
 ```python
 from harness import MCPClient, MCPServerConfig, create_default_registry
 
 registry = create_default_registry(".")
-mcp = MCPClient.from_stdio(MCPServerConfig(name="fs", command="npx", args=["-y", "@modelcontextprotocol/server-filesystem", "."]))
+mcp = MCPClient.from_stdio(MCPServerConfig(
+    name="fs", command="npx", args=["-y", "@modelcontextprotocol/server-filesystem", "."]))
 await mcp.connect()
-mcp.register_tools(registry)  # registers fs__read_file, etc.
+mcp.register_tools(registry)   # registers fs__read_file, ...
 ```
 
----
+## Safety
 
-## FastAPI SSE Endpoints
+`SafetyPolicy` reduces accidents. It is **not a security boundary**.
 
-| Method | Endpoint | Purpose |
+- The deny floor is a list of regular expressions over the `bash` command (recursive `rm` of `/` or `~`, `mkfs`, `dd of=/dev/`, fork bombs, `curl | sh`, obvious credential exfiltration). Regexes cannot catch everything; `sh -c`, `python -c` and encodings get around them. It applies in every mode, including `yolo`.
+- `default` mode asks before every mutating tool. `yolo` runs them without asking, so `bash` can do anything the OS user can.
+- File tools ask before touching paths outside the workspace; credential paths (`~/.ssh`, `id_rsa`, `.aws/credentials`, ...) are always refused.
+- Subprocesses do not inherit environment variables that look like secrets (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, ...), but a command can still read files the user can read.
+- `web_fetch` refuses private and loopback addresses and needs approval in `default` mode. `browser_check` only opens `localhost` pages.
+- For untrusted tasks or models, run the harness in a container or VM.
+
+## Testing
+
+The suite has 159 deterministic tests. They use a mock model and never touch the network; a few start local subprocesses or a local server.
+
+```bash
+.venv/bin/pytest -q
+.venv/bin/ruff check harness cli tests evolution
+```
+
+One test drives a real Chromium against a local page; it is skipped automatically when Chromium is not installed.
+
+Run the evaluation tasks against a real model (costs API tokens):
+
+```bash
+export NVIDIA_API_KEY=...       # or GEMINI_API_KEY with --provider gemini
+.venv/bin/python -m evolution.baseline --provider nvidia --split test --prefix hard_ \
+    --repeats 3 --max-turns 25 --out baseline_hard_test.json
+```
+
+## Evaluation
+
+The `evolution/` package holds 36 tasks (18 train, 18 held-out, easy and hard). Each task is a directory with a prompt, setup files, a reference solution and a pytest grader. A test checks that every task fails when unsolved and passes with its reference solution. The baseline runner executes the harness in `yolo` mode inside a throwaway temp workspace and excludes provider crashes (quota, overload) from pass rates.
+
+Results on the 8 hard held-out tasks, 3 runs each (24 runs), with `nvidia/nemotron-3.5-lightning-30b-a3b` on NVIDIA's free tier and a 25-turn limit:
+
+| Configuration | Pass rate | Notes |
 |---|---|---|
-| `POST` | `/sessions` | Create a session (`cwd`, `approval_mode`, `provider`, `model_name`) |
-| `POST` | `/sessions/{id}/run` | Stream `HarnessEvent`s over Server-Sent Events (`text/event-stream`) |
-| `POST` | `/sessions/{id}/approve` | Resolve a pending `approval_required` tool execution (`{"approved": true}`) |
-| `GET` | `/sessions/{id}` | Fetch persisted session metadata and ordered events from SQLite |
+| After prompt, stuck-detector and malformed-JSON fixes | **58%** (14/24) | about 4M tokens |
+| Current defaults (self-check, pruning, extra tools, longer prompt) | **50%** (12/24) | about 5.2M tokens; average turns rose, two tasks now average the full 25 |
 
----
+Per-task results (earlier configuration / current): `fix_ttlcache` 3/3 and 2/3, `token_bucket` 3/3 and 3/3, `log_summary` 2/3 and 3/3, `csv_parser` 2/3 and 0/3, `event_bus` 2/3 and 1/3, `matrix_ops` 1/3 and 2/3, `bank_account` 1/3 and 1/3, `semver` 0/3 and 0/3.
 
-## Benchmarks & Verification
+How to read this:
 
-- **Test Suite:** `27 / 27` `pytest` tests passing (`MockModel`, zero network calls), `ruff` clean.
-- **Runtime Micro-Benchmarks (`MockModel`):**
-  - **5.67×** faster on batched read-only tool calls (`asyncio.gather` vs. sequential writes).
-  - **69.2%** token reduction via pair-preserving context compaction.
-  - **90%** turn savings on stuck-loop detection (halted at turn 5 vs. 50 max).
-  - **100% (7/7)** block rate on destructive/exfiltration commands in `yolo` mode.
-  - **69.7 ms** FastAPI SSE + SQLite end-to-end session round-trip.
-- **Live Public Benchmark Slices (`gemini-3.1-flash-lite`):**
-  - **OpenAI HumanEval (`HumanEval/0`–`5`):** `6 / 6` (**100.0% pass@1**).
-  - **Terminal-Bench (`analyze-access-logs`, `assign-seats`):** `1 / 2` (**50.0%**).
+- Treat both rows as a small-sample baseline for a small free-tier model. At n = 24 the two-run gap is within noise, so the current defaults are not shown to be better or worse.
+- The current configuration changed several things at once, so nothing here isolates which one cost turns. A one-factor-at-a-time rerun (`--max-turns 40`, `--no-self-check`) is the obvious next step.
+- A first single run scored 3/8; three of its five failures passed on a plain rerun. One run per task is not enough to draw conclusions.
+- Failure analysis of that first run led to real fixes: the stuck detector halted legitimate fix-and-retest loops, malformed tool-call JSON crashed a run, and the system prompt was a single sentence.
 
----
+Results from earlier versions of this README (HumanEval, Terminal-Bench, mock-model micro-benchmarks) are not reproducible from this repository and have been removed.
 
-## Repository Layout
+## Project layout
 
 ```text
 py-harness/
 ├── harness/
-│   ├── base.py          # BaseHarness async loop + OOP hooks
-│   ├── llm.py           # Model Protocol + Gemini, Anthropic, OpenAI, MockModel
-│   ├── tools.py         # ToolRegistry + bash, read_file, write_file, search_replace, glob, grep
-│   ├── middleware.py    # TurnLimit, CostCap, StuckDetector, AutoCompact
-│   ├── safety.py        # plan/default/yolo modes + hardcoded deny floor
-│   ├── compaction.py    # Token estimation + pair-preserving compaction
-│   ├── context.py       # Hierarchical AGENTS.md discovery
-│   ├── skills.py        # Lazy-loaded SKILL.md registry + load_skill
-│   ├── subagent.py      # Bounded delegate_task subagent runner
-│   ├── mcp.py           # Stdio JSON-RPC 2.0 MCPClient
-│   ├── storage.py       # SQLite SessionStore + JSONL export
+│   ├── base.py          # BaseHarness loop, four hooks, multi-turn history, self-check
+│   ├── executor.py      # tool phase: safety checks, parallel reads, serial edits, middleware
+│   ├── prompt.py        # system prompt: environment facts and working-method guide
+│   ├── llm.py           # Model Protocol, MockModel, provider factory
+│   ├── providers/       # Gemini, Anthropic, OpenAI-compatible (also NVIDIA NIM)
+│   ├── retry.py         # RetryingModel
+│   ├── registry.py      # ToolRegistry: validation, argument aliases, truncation
+│   ├── tools.py         # bash, read/write, search_replace, glob, grep
+│   ├── process.py       # background processes and bg_* tools
+│   ├── browser.py       # browser_check (Playwright, optional)
+│   ├── webfetch.py      # web_fetch
+│   ├── todo.py          # todo_write
+│   ├── plan.py          # plan-first gate and submit_plan
+│   ├── checkpoint.py    # file snapshots for undo
+│   ├── middleware.py    # turn, cost, token limits; stuck detector; auto-compaction
+│   ├── pruning.py       # shrinks stale tool output
+│   ├── compaction.py    # token estimation and pair-preserving compaction
+│   ├── safety.py        # modes, deny floor, workspace and credential checks
+│   ├── context.py       # hierarchical AGENTS.md discovery
+│   ├── skills.py        # lazily loaded SKILL.md registry
+│   ├── subagent.py      # bounded delegate_task
+│   ├── mcp.py           # stdio JSON-RPC 2.0 client
+│   ├── verify.py        # VerifiedHarness
+│   ├── variants.py      # name to harness-class registry
+│   ├── storage.py       # SQLite sessions, events, conversations
 │   └── server.py        # FastAPI HTTP + SSE server
-├── cli/
-│   └── main.py          # Typer + Rich CLI
-└── tests/               # 27 deterministic pytest tests
+├── cli/main.py          # Typer + Rich CLI
+├── evolution/           # graded tasks, grader, baseline runner
+├── tests/               # deterministic pytest suite
+└── docs/images/         # architecture diagrams and screenshots
 ```
+
+The architecture diagram was generated with [Archify](https://github.com/tt-a1i/archify) from the source at commit `53ad200`, with 25 source references verified.
+
+## Limitations
+
+- **Not a sandbox.** See [Safety](#safety).
+- **Small-model results only.** All measurements use one free-tier model; nothing here is evidence about frontier models.
+- **Streaming** works for OpenAI-compatible providers only; Gemini and Anthropic return whole responses.
+- **Undo is in memory** and covers `write_file` and `search_replace`, not edits made through `bash`.
+- **`browser_check` is text-only** (plus an optional screenshot file); it cannot judge visual design.
+- **No authentication** on the server, no parallel subagents, no MCP config file or reconnect.
+- **`base.py` is about 400 lines**, over the 300-line guideline in `AGENTS.md`.
+- **Layer 2 is not built.** `PLAN.md` describes an optimizer that clusters failures and evolves harness subclasses (`cluster.py`, `evolver.py`, `router.py`, `report.py`). Only its inputs exist: the task sets, the grader and the baseline runner.
