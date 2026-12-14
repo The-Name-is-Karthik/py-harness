@@ -143,6 +143,8 @@ The server has no authentication and binds to `127.0.0.1` by default. Do not exp
 
 ### MCP
 
+Verified against the official `@modelcontextprotocol/server-filesystem` server (16 tools discovered, `fs__read_text_file` called through the registry).
+
 ```python
 from harness import MCPClient, MCPServerConfig, create_default_registry
 

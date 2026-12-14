@@ -120,6 +120,8 @@ class StdioMCPTransport:
         """Terminate the MCP server subprocess if still running."""
         if self._proc is None:
             return
+        if self._proc.stdin is not None and not self._proc.stdin.is_closing():
+            self._proc.stdin.close()
         if self._proc.returncode is None:
             self._proc.terminate()
             try:
